@@ -401,21 +401,28 @@ def debug_commerce_title(product_id: int, db: Session = Depends(get_db)):
     검색에는 새 제목이 뜨는데 이력엔 안 남던 상품(pid=8 등)이 정말
     '채널 노출명만 바뀐' 경우인지 확인하는 용도.
     """
-    from backend.commerce import fetch_product_commerce_info
+    from backend.commerce import fetch_product_commerce_result
 
     product = db.get(TrackedProduct, product_id)
     if not product:
         return {"error": "product not found"}
-    info = fetch_product_commerce_info(
+    result = fetch_product_commerce_result(
         product.naver_product_id,
         product.store.commerce_id_key if product.store else None,
         product.store.commerce_secret_key if product.store else None,
     )
+    info = result["info"]
     return {
         "product_id": product_id,
         "store": product.store.name if product.store else None,
         "naver_product_id": product.naver_product_id,
-        "commerce_ok": info is not None,
+        "commerce_ok": result["ok"],
+        # 실패했을 때 왜 실패했는지 — 예전엔 commerce_ok=false 하나로 끝나서
+        # 자격증명 만료인지 레이트리밋인지 구분할 수 없었다.
+        "reason": result["reason"],
+        "detail": (str(result["detail"])[:300] if result.get("detail") else None),
+        "http_status": result.get("http_status"),
+        "ip_blocked": result.get("ip_blocked", False),
         "channel_name": info["channel_name"] if info else None,
         "channel_name_path": info["channel_name_path"] if info else None,
         "origin_name": info["origin_name"] if info else None,

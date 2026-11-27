@@ -1105,9 +1105,43 @@ async function addStore() {
 }
 
 async function deleteStore(id) {
-  if (!confirm('스토어를 삭제하면 연결된 상품도 함께 삭제됩니다. 계속하시겠습니까?')) return;
-  await fetch(`${API}/stores/${id}`, { method: 'DELETE' });
-  toast('삭제되었습니다.'); loadStores();
+  // 예전엔 res.ok를 보지 않고 무조건 '삭제되었습니다'를 띄웠다. 서버에서 FK 오류로
+  // 500이 나도 성공처럼 보여서, 삭제가 안 되는데 원인을 알 수 없었다.
+  let res = await fetch(`${API}/stores/${id}`, { method: 'DELETE' });
+
+  if (res.status === 409) {
+    // 상품이 딸려 있다 — 무엇이 사라지는지 숫자로 보여주고 다시 묻는다.
+    let d = {};
+    try { d = (await res.json()).detail || {}; } catch {}
+    const i = d.impact || {};
+    const lines = [
+      `스토어 '${d.store_name || id}'를 삭제하면 다음이 모두 사라집니다.`,
+      '',
+      `· 상품 ${i.products ?? '?'}개`,
+      `· 순위 이력 ${(i.rank_history ?? 0).toLocaleString()}건`,
+      `· 제목 변경 이력 ${(i.title_history ?? 0).toLocaleString()}건`,
+      `· 태그 변경 이력 ${(i.tag_history ?? 0).toLocaleString()}건`,
+      '',
+      '되돌릴 수 없습니다. 정말 삭제할까요?'
+    ];
+    if (!confirm(lines.join('\n'))) { toast('삭제를 취소했습니다.'); return; }
+    res = await fetch(`${API}/stores/${id}?cascade=true`, { method: 'DELETE' });
+  }
+
+  if (res.ok) {
+    toast('삭제되었습니다.');
+    loadStores();
+    return;
+  }
+
+  let msg = `삭제 실패 (HTTP ${res.status})`;
+  try {
+    const body = await res.json();
+    const detail = body.detail;
+    if (typeof detail === 'string') msg = `삭제 실패: ${detail}`;
+    else if (detail && detail.message) msg = `삭제 실패: ${detail.message}`;
+  } catch {}
+  toast(msg);
 }
 
 /* ════════════════════════════════
@@ -1192,6 +1226,19 @@ async function loadProducts() {
             </div>
             <div style="margin-bottom:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               <code style="font-size:.7rem;background:#f5f5f5;color:#666;padding:2px 7px;border-radius:4px;user-select:all" title="네이버 상품 ID (매칭 기준)">ID: ${escH(p.naver_product_id)}</code>
+              <div id="purl-view-${p.id}" style="display:flex;align-items:center;gap:6px;flex:1;min-width:140px">
+                <span style="font-size:.7rem;color:#aaa;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%"
+                      title="${escH(p.product_url)}">${escH(p.product_url)}</span>
+                <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:.72rem;flex-shrink:0"
+                        onclick="startEditUrl(${p.id},'${escQ(p.product_url || '')}')">URL 수정</button>
+              </div>
+              <div id="purl-edit-${p.id}" style="display:none;align-items:center;gap:5px;flex:1;min-width:220px;flex-wrap:wrap">
+                <input id="purl-input-${p.id}" value="${escH(p.product_url || '')}" placeholder="https://smartstore.naver.com/.../products/숫자"
+                  style="flex:1;min-width:180px;padding:3px 8px;font-size:.78rem;border:1.5px solid #03c75a;border-radius:5px;outline:none"
+                  onkeydown="if(event.key==='Enter')saveProductUrl(${p.id});if(event.key==='Escape')cancelEditUrl(${p.id})">
+                <button class="btn btn-primary btn-sm" style="padding:3px 10px" onclick="saveProductUrl(${p.id})">저장</button>
+                <button class="btn btn-ghost btn-sm" style="padding:3px 8px" onclick="cancelEditUrl(${p.id})">취소</button>
+              </div>
             </div>
             <div style="font-size:.73rem;color:#aaa;margin-bottom:5px;font-weight:600">키워드</div>
             ${renderKwTags(p)}
@@ -1303,15 +1350,91 @@ async function saveProductName(id) {
   } else toast('수정 실패');
 }
 
+/* URL 수정 — 등록할 때 URL을 잘못 넣은 경우를 되살린다.
+   URL은 표시용이 아니라 naver_product_id를 결정하는 값이다. 상품 ID가 바뀌면
+   그동안 쌓인 순위 이력은 '다른 상품의 기록'이 되므로 지울지 사용자에게 묻는다. */
+function startEditUrl(id, url) {
+  const edit = document.getElementById(`purl-edit-${id}`);
+  document.getElementById(`purl-view-${id}`).style.display = 'none';
+  edit.style.display = 'flex';
+  const input = document.getElementById(`purl-input-${id}`);
+  input.value = url;
+  input.focus();
+  input.select();
+}
+
+function cancelEditUrl(id) {
+  document.getElementById(`purl-edit-${id}`).style.display = 'none';
+  document.getElementById(`purl-view-${id}`).style.display = 'flex';
+}
+
+async function saveProductUrl(id) {
+  const url = document.getElementById(`purl-input-${id}`).value.trim();
+  if (!url) { toast('URL을 입력하세요.'); return; }
+
+  const send = (clearHistory) => fetch(`${API}/products/${id}/url`, {
+    method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ product_url: url, clear_history: clearHistory })
+  });
+
+  // 먼저 이력을 보존한 채로 보내서, 상품 ID가 바뀌는지와 이력이 몇 건인지 받는다.
+  let res = await send(false);
+  if (!res.ok) {
+    let msg = `URL 수정 실패 (HTTP ${res.status})`;
+    try { const b = await res.json(); if (typeof b.detail === 'string') msg = b.detail; } catch {}
+    toast(msg);
+    return;
+  }
+
+  const data = await res.json();
+  if (data.naver_product_id_changed && data.history_rows_kept > 0) {
+    const ok = confirm(
+      [
+        '상품 ID가 바뀌었습니다.',
+        `  ${data.old_naver_product_id} → ${data.new_naver_product_id}`,
+        '',
+        `기존 이력 ${data.history_rows_kept.toLocaleString()}건은 이전 상품의 기록입니다.`,
+        '그래프가 섞이지 않도록 지울까요?',
+        '',
+        '[확인] 지운다 (되돌릴 수 없음)   [취소] 그대로 남긴다'
+      ].join('\n')
+    );
+    if (ok) {
+      // URL은 이미 반영됐다. 이력만 정리하려고 같은 URL로 한 번 더 보낸다.
+      const res2 = await send(true);
+      if (res2.ok) {
+        const d2 = await res2.json();
+        toast(`URL 수정 완료. 이전 이력 ${d2.history_rows_cleared.toLocaleString()}건을 삭제했습니다.`);
+      } else {
+        toast('URL은 수정했지만 이력 삭제에 실패했습니다.');
+      }
+      loadProducts();
+      return;
+    }
+  }
+
+  toast(data.naver_product_id_changed
+    ? `URL 수정 완료. 상품 ID가 ${data.new_naver_product_id} 로 변경되었습니다.`
+    : 'URL이 수정되었습니다.');
+  loadProducts();
+}
+
 async function toggleProduct(id) {
   await fetch(`${API}/products/${id}/toggle`, { method: 'PATCH' });
   loadProducts();
 }
 
 async function deleteProduct(id) {
-  if (!confirm('이 상품 추적을 삭제할까요?')) return;
-  await fetch(`${API}/products/${id}`, { method: 'DELETE' });
-  toast('삭제되었습니다.'); loadProducts();
+  if (!confirm('이 상품 추적을 삭제할까요?\n순위·제목·태그 이력도 함께 사라지며 되돌릴 수 없습니다.')) return;
+  const res = await fetch(`${API}/products/${id}`, { method: 'DELETE' });
+  if (!res.ok) {
+    let msg = `삭제 실패 (HTTP ${res.status})`;
+    try { const b = await res.json(); if (typeof b.detail === 'string') msg = `삭제 실패: ${b.detail}`; } catch {}
+    toast(msg);
+    return;
+  }
+  toast('삭제되었습니다.');
+  loadProducts();
 }
 
 /* ════════════════════════════════

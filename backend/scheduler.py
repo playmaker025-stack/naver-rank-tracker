@@ -12,37 +12,139 @@ from sqlalchemy import desc
 scheduler = BackgroundScheduler(timezone="Asia/Seoul")
 
 
+COMMERCE_ALERT_TYPE = "commerce_api_error"
+
+
+def commerce_credential_sets(db) -> list[dict]:
+    """활성 상품이 실제로 쓰는 커머스 자격증명 세트를 중복 없이 모은다.
+
+    커머스 API 앱은 판매자 계정 단위라 스토어마다 자격증명이 다르다. 자격증명
+    지정이 없는 스토어는 기본값(DEFAULT_ID_KEY)으로 떨어지므로 같은 세트로 묶인다.
+
+    반환: [{"id_key", "secret_key", "stores": [스토어명...]}]
+    """
+    from backend.commerce import DEFAULT_ID_KEY, DEFAULT_SECRET_KEY
+
+    grouped: dict[tuple, dict] = {}
+    products = db.query(TrackedProduct).filter(TrackedProduct.is_active == True).all()  # noqa: E712
+    for p in products:
+        store = p.store
+        id_key = (store.commerce_id_key if store else None) or DEFAULT_ID_KEY
+        secret_key = (store.commerce_secret_key if store else None) or DEFAULT_SECRET_KEY
+        key = (id_key, secret_key)
+        entry = grouped.setdefault(key, {"id_key": id_key, "secret_key": secret_key, "stores": []})
+        name = (store.name if store else None) or f"store#{p.store_id}"
+        if name not in entry["stores"]:
+            entry["stores"].append(name)
+    return list(grouped.values())
+
+
+def _sync_commerce_alert(db, cred_set: dict, result: dict) -> bool:
+    """검사 결과를 SystemAlert에 반영한다. 새로 생긴 장애면 True를 돌려준다.
+
+    중복 방지가 목적이다. 예전 구현은 실패할 때마다 매 수집(1일 2회)에 텔레그램을
+    보내도록 돼 있어, 장애가 길어지면 같은 메시지를 계속 받게 된다. 여기서는
+    '같은 자격증명에 대해 아직 해제되지 않은 알림'이 있으면 조용히 넘기고,
+    상태가 바뀔 때만(새 장애 발생 / 복구) 알린다.
+
+    SystemAlert.keyword 컬럼을 자격증명 env 변수명 보관용으로 쓴다 — 이 테이블은
+    원래 키워드 단위 알림을 염두에 둔 것이지만 현재 대시보드에서 렌더링하지
+    않으므로, 중복 판정 키로 재사용해도 표시가 깨질 데가 없다.
+    """
+    from backend.models import SystemAlert
+
+    id_key = cred_set["id_key"]
+    existing = (
+        db.query(SystemAlert)
+        .filter(
+            SystemAlert.type == COMMERCE_ALERT_TYPE,
+            SystemAlert.keyword == id_key,
+            SystemAlert.is_dismissed == False,  # noqa: E712
+        )
+        .first()
+    )
+
+    if result["ok"]:
+        # 복구됨 — 떠 있던 알림을 내린다.
+        if existing:
+            existing.is_dismissed = True
+        return False
+
+    stores = ", ".join(cred_set["stores"])
+    detail = result.get("detail") or ""
+    reason_text = f"[{id_key}] {stores} — {result.get('reason')}"
+    if detail:
+        reason_text = f"{reason_text}: {detail[:200]}"
+
+    if existing:
+        # 이미 알린 장애. 사유가 바뀌었으면 기록만 갱신하고 재알림은 하지 않는다.
+        existing.reason = reason_text
+        return False
+
+    db.add(SystemAlert(type=COMMERCE_ALERT_TYPE, reason=reason_text, keyword=id_key))
+    return True
+
+
 def _check_commerce_ip_and_alert() -> None:
-    """Commerce API 연동 실패(IP 차단, 프록시 오류, 자격증명 만료 등) 시 텔레그램으로 알림.
-    이전에는 'IP 차단' 문구가 정확히 일치할 때만 알림이 갔고, 프록시 연결 실패
-    같은 다른 종류의 실패는 조용히 넘어가 며칠간 감지가 죽어있어도 아무도 몰랐음."""
-    from backend.commerce import check_commerce_ip
+    """커머스 API 연동 실패(IP 차단, 프록시 오류, 자격증명 만료 등)를 스토어별로 검사.
+
+    예전에는 인자 없는 check_commerce_ip()를 한 번만 불러 **기본 자격증명만**
+    검사했다. 스토어별 _ID_2/_ID_3이 죽어도 알림이 가지 않았고, 그게 전담판다
+    상품이 두 달 가까이 조회되지 않는데도 아무 통보가 없던 직접 원인이다.
+    이제 활성 상품이 쓰는 모든 자격증명 세트를 각각 검사한다.
+    """
+    from backend.commerce import check_commerce_ip, get_current_ip
     from backend.telegram import _send
     import logging
 
-    result = check_commerce_ip()
-    if result["ok"]:
+    db = SessionLocal()
+    try:
+        cred_sets = commerce_credential_sets(db)
+        if not cred_sets:
+            return
+
+        new_failures: list[tuple[dict, dict]] = []
+        for cred_set in cred_sets:
+            try:
+                result = check_commerce_ip(cred_set["id_key"], cred_set["secret_key"])
+            except Exception as exc:
+                logging.exception("커머스 자격증명 검사 실패: %s", cred_set["id_key"])
+                result = {"ok": False, "reason": "check_crashed",
+                          "detail": f"{type(exc).__name__}: {exc}", "ip_blocked": False}
+            if not result["ok"]:
+                logging.warning(
+                    "Commerce check failed. id_key=%s stores=%s reason=%s detail=%s",
+                    cred_set["id_key"], cred_set["stores"],
+                    result.get("reason"), result.get("detail"),
+                )
+            if _sync_commerce_alert(db, cred_set, result):
+                new_failures.append((cred_set, result))
+        db.commit()
+    finally:
+        db.close()
+
+    if not new_failures:
         return
 
-    ip = result.get("ip", "unknown")
-    reason = result.get("reason", "unknown error")
-    if result.get("ip_blocked"):
-        msg = (
-            f"⚠️ <b>[커머스 API] IP 변경 감지</b>\n"
-            f"현재 서버 IP: <code>{ip}</code>\n\n"
-            f"네이버 스마트스토어 센터 → 외부 서비스 연동 → API 설정에서\n"
-            f"위 IP를 허용 IP로 등록해 주세요.\n"
-            f"등록 전까지 제목·태그 변경 감지가 작동하지 않습니다."
-        )
-    else:
-        msg = (
-            f"⚠️ <b>[커머스 API] 연동 실패</b>\n"
-            f"현재 서버 IP: <code>{ip}</code>\n"
-            f"사유: <code>{reason}</code>\n\n"
-            f"제목·태그 변경 감지가 작동하지 않고 있습니다."
-        )
-    _send(msg)
-    logging.warning("Commerce API check failed. current_ip=%s reason=%s", ip, reason)
+    ip = get_current_ip()
+    lines = [f"⚠️ <b>[커머스 API] 연동 실패 {len(new_failures)}건</b>",
+             f"현재 서버 IP: <code>{ip}</code>", ""]
+    any_ip_blocked = False
+    for cred_set, result in new_failures:
+        stores = ", ".join(cred_set["stores"])
+        lines.append(f"• <b>{stores}</b> (<code>{cred_set['id_key']}</code>)")
+        lines.append(f"  사유: <code>{result.get('reason')}</code>")
+        if result.get("detail"):
+            lines.append(f"  상세: <code>{str(result['detail'])[:150]}</code>")
+        if result.get("ip_blocked"):
+            any_ip_blocked = True
+    lines.append("")
+    if any_ip_blocked:
+        lines.append("네이버 스마트스토어 센터 → 외부 서비스 연동 → API 설정에서")
+        lines.append("위 IP를 허용 IP로 등록해 주세요.")
+    lines.append("해당 스토어의 제목·태그 변경 감지가 작동하지 않습니다.")
+    lines.append("(같은 장애는 반복 알리지 않습니다. 대시보드 알림을 해제하면 다시 알립니다.)")
+    _send("\n".join(lines))
 
 
 def _run_collection():
@@ -68,7 +170,14 @@ def _run_collection():
 
 
 def _run_collection_inner():
-    _check_commerce_ip_and_alert()
+    # 자격증명 검사는 진단이다 — 여기서 터져도 순위 수집은 계속돼야 한다.
+    # 예전 구현은 호출 하나뿐이었지만 이제 DB 조회 + 스토어별 네트워크 호출을
+    # 하므로 실패 지점이 늘었다. 진단이 본업을 막는 구조를 만들지 않는다.
+    import logging as _logging
+    try:
+        _check_commerce_ip_and_alert()
+    except Exception:
+        _logging.exception("커머스 자격증명 검사 실패 — 순위 수집은 계속 진행한다")
     db = SessionLocal()
     try:
         products = db.query(TrackedProduct).filter(TrackedProduct.is_active == True).all()  # noqa: E712

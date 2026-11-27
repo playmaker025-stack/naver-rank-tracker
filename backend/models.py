@@ -17,7 +17,12 @@ class Store(Base):
     commerce_secret_key: Mapped[str | None] = mapped_column(String, nullable=True, comment="커머스API Secret env 변수명 (기본: NAVER_COMMERCE_CLIENT_SECRET)")
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
-    products: Mapped[list["TrackedProduct"]] = relationship(back_populates="store")
+    # cascade가 없으면 스토어 삭제 시 SQLAlchemy가 자식 상품의 store_id를 NULL로
+    # 바꾸려 하고, 그 컬럼은 nullable=False라 커밋에서 IntegrityError가 난다.
+    # 그래서 상품이 하나라도 있는 스토어는 삭제가 조용히 실패했다.
+    products: Mapped[list["TrackedProduct"]] = relationship(
+        back_populates="store", cascade="all, delete-orphan"
+    )
 
 
 class TrackedProduct(Base):
@@ -35,6 +40,12 @@ class TrackedProduct(Base):
     store: Mapped["Store"] = relationship(back_populates="products")
     keywords: Mapped[list["ProductKeyword"]] = relationship(back_populates="product", cascade="all, delete-orphan")
     rank_history: Mapped[list["ProductRankHistory"]] = relationship(back_populates="product", cascade="all, delete-orphan")
+    # 아래 세 이력 테이블은 tracked_products를 참조하면서 관계가 선언돼 있지 않았다.
+    # 그래서 상품 삭제도 이력이 쌓인 상품에서는 FK 때문에 실패했다.
+    # 자식 쪽에 부모 참조 속성이 없으므로 back_populates 없이 단방향으로 둔다.
+    title_history: Mapped[list["ProductTitleHistory"]] = relationship(cascade="all, delete-orphan")
+    tag_history: Mapped[list["ProductTagHistory"]] = relationship(cascade="all, delete-orphan")
+    page_metrics: Mapped[list["ProductPageMetrics"]] = relationship(cascade="all, delete-orphan")
 
 
 class ProductKeyword(Base):

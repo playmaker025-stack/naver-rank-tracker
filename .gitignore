@@ -7,3 +7,11 @@ __pycache__/
 venv/
 *.egg-info/
 .DS_Store
+
+# Claude Code 로컬 설정 — mansur-rank-tracker와 동일 규칙
+# ECC 스킬(.claude/skills/)은 설치 명령으로 재현 가능하고,
+# .claude/ecc/install-state.json에는 머신 고유 절대경로가 박힌다.
+#   재설치: npx -y -p ecc-universal@2.2.3 ecc-install \
+#             --target claude-project --skills python-testing,data-scraper-agent --no-hooks
+.claude/*
+!.claude/agents/

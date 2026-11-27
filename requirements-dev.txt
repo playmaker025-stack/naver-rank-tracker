@@ -1,0 +1,26 @@
+# 테스트 전용 의존성 — 운영 이미지(Dockerfile)에는 포함하지 않는다.
+#
+#   python -m venv .venv
+#   .venv/Scripts/python.exe -m pip install -r requirements-dev.txt
+#   .venv/Scripts/python.exe -m pytest
+#
+# 주의 1 — psycopg2-binary 제외:
+#   requirements.txt 의 psycopg2-binary==2.9.9 는 Python 3.14 용 휠이 없어
+#   소스 빌드(pg_config 필요)로 떨어진다. 테스트는 SQLite만 쓰므로 제외한다.
+#   운영은 Dockerfile 의 Python 3.11 이라 영향 없다.
+#
+# 주의 2 — SQLAlchemy 버전이 운영과 다르다:
+#   운영 핀은 2.0.35 이고 Python 3.11 에서 정상이다. 그런데 2.0.35 는 Python
+#   3.14 의 typing 변경과 충돌해(`Union.__getitem__` TypeError) 모델 import
+#   자체가 깨진다. 이 PC에는 3.14 만 있어서 로컬 테스트만 2.0.4x 이상을 쓴다.
+#   테스트가 건드리는 ORM 기능(query/filter/add/commit)은 2.0.x 안에서 안정적이라
+#   이 괴리를 감수한다. 운영 핀을 올리려면 별도로 검증할 일이다.
+fastapi==0.115.0
+uvicorn[standard]==0.30.6
+sqlalchemy>=2.0.44,<2.1
+httpx==0.27.2
+apscheduler==3.10.4
+python-dotenv==1.0.1
+pydantic-settings==2.5.2
+bcrypt==4.2.0
+pytest==8.3.3
