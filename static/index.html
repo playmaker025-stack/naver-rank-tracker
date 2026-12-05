@@ -367,6 +367,15 @@
     .alert-report-btn:hover { opacity: .85; }
 
     /* ── 랭킹 현황 키워드 행 ── */
+    .tr-hover-row { cursor: default; }
+    .tr-hover-row:hover { background: #f4faf6; }
+    #trHoverChart {
+      position: fixed; z-index: 1000; display: none; pointer-events: none;
+      width: 340px; padding: 10px 12px 6px; background: #fff;
+      border: 1px solid #e3e3e3; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.14);
+    }
+    #trHoverChart .trh-title { font-size: .75rem; font-weight: 700; color: #555; margin-bottom: 4px; }
+    #trHoverChart .trh-msg { font-size: .75rem; color: #aaa; padding: 30px 0; text-align: center; }
     .rank-kw-row {
       display: flex; align-items: center; gap: 10px;
       padding: 8px 14px; border-bottom: 1px solid #f5f5f5; font-size: .83rem;
@@ -529,6 +538,7 @@
 </div>
 
 <div id="toast"></div>
+<div id="trHoverChart"><div class="trh-title"></div><div class="trh-msg"></div><canvas id="trHoverCanvas" height="150"></canvas></div>
 
 <script>
 const API = '/api';
@@ -1466,6 +1476,7 @@ async function deleteProduct(id) {
 let _trafficKeywords = {};
 
 async function loadTraffic() {
+  Object.keys(_trHistCache).forEach(k => delete _trHistCache[k]);
   const container = document.getElementById('trafficContainer');
   container.innerHTML = '<p class="empty-msg">로딩 중…</p>';
   try {
@@ -1519,12 +1530,14 @@ async function loadTraffic() {
               ${kws.length ? kws.map(k => {
                 const r = rankMap[`${p.id}|${k}`];
                 return `
-                <div class="rank-kw-row">
+                <div class="rank-kw-row tr-hover-row"
+                     onmouseenter="showTrafficHoverChart(event,${p.id},'${escQ(k)}')"
+                     onmousemove="moveTrafficHoverChart(event)"
+                     onmouseleave="hideTrafficHoverChart()">
                   <span class="kw-tag">${escH(k)}</span>
                   <span class="rank-curr">${r ? (r.rank != null ? r.rank + '위' : '순위 밖') : '수집 전'}</span>
                   <span>${r ? rankChange(r.rank, r.prev_rank) : ''}</span>
                   <span class="rank-time">${r ? fmtDate(r.collected_at) : ''}</span>
-                  <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:.72rem" onclick="openChart(${p.id},'${escQ(k)}','${escQ(p.product_name || '')}')">📈</button>
                   <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:.72rem" onclick="removeTrafficKeyword(${p.id},'${escQ(k)}')" title="키워드 삭제">×</button>
                 </div>`; }).join('') : '<p style="font-size:.78rem;color:#bbb">키워드 없음</p>'}
               <div style="display:flex;gap:5px;margin-top:8px">
@@ -1538,6 +1551,79 @@ async function loadTraffic() {
   } catch {
     container.innerHTML = '<p class="empty-msg">데이터 로드 실패</p>';
   }
+}
+
+/* 키워드 행에 마우스를 올리면 30일 순위 그래프를 띄운다 (클릭 없이) */
+const _trHistCache = {};
+let _trHoverChart = null;
+let _trHoverToken = 0;
+
+function moveTrafficHoverChart(ev) {
+  const box = document.getElementById('trHoverChart');
+  const w = box.offsetWidth || 340, h = box.offsetHeight || 200;
+  let x = ev.clientX + 16, y = ev.clientY + 16;
+  if (x + w > window.innerWidth - 8) x = ev.clientX - w - 16;
+  if (y + h > window.innerHeight - 8) y = ev.clientY - h - 16;
+  box.style.left = Math.max(8, x) + 'px';
+  box.style.top = Math.max(8, y) + 'px';
+}
+
+function hideTrafficHoverChart() {
+  _trHoverToken++;
+  document.getElementById('trHoverChart').style.display = 'none';
+}
+
+async function showTrafficHoverChart(ev, productId, keyword) {
+  const token = ++_trHoverToken;
+  const box = document.getElementById('trHoverChart');
+  const msg = box.querySelector('.trh-msg');
+  const canvas = document.getElementById('trHoverCanvas');
+  box.querySelector('.trh-title').textContent = `📈 "${keyword}" 30회 순위 추이`;
+  box.style.display = 'block';
+  moveTrafficHoverChart(ev);
+
+  const key = `${productId}|${keyword}`;
+  let data = _trHistCache[key];
+  if (!data) {
+    msg.textContent = '불러오는 중…'; msg.style.display = 'block'; canvas.style.display = 'none';
+    try {
+      const res = await fetch(`${API}/rankings/products/${productId}/history?keyword=${encodeURIComponent(keyword)}&limit=30`);
+      if (!res.ok) throw new Error();
+      data = _trHistCache[key] = await res.json();
+    } catch {
+      if (token === _trHoverToken) msg.textContent = '불러오기 실패';
+      return;
+    }
+  }
+  if (token !== _trHoverToken) return;  // 그새 다른 행으로 옮겨갔다
+
+  if (!data.length || data.every(d => d.rank == null)) {
+    msg.textContent = data.length ? '기간 내 25위 안에 든 적 없음' : '수집 기록 없음';
+    msg.style.display = 'block'; canvas.style.display = 'none';
+    return;
+  }
+  msg.style.display = 'none'; canvas.style.display = 'block';
+
+  const labels = data.map(d => { const dt = new Date(d.collected_at); return `${dt.getMonth()+1}/${dt.getDate()} ${dt.getHours()}시`; });
+  const ranks = data.map(d => d.rank);
+  const colors = ranks.map((r, i) => i > 0 && r !== ranks[i - 1] ? '#e74c3c' : '#4a90e2');
+  if (_trHoverChart) _trHoverChart.destroy();
+  _trHoverChart = new Chart(canvas, {
+    type: 'line',
+    data: { labels, datasets: [{
+      data: ranks, borderColor: '#4a90e2', backgroundColor: 'rgba(100,149,237,.12)',
+      pointBackgroundColor: colors, pointBorderColor: colors, pointRadius: 3,
+      tension: 0.3, fill: true, borderWidth: 2, spanGaps: false,
+    }]},
+    options: {
+      animation: false, responsive: true,
+      plugins: { legend: { display: false }, tooltip: { enabled: false } },
+      scales: {
+        y: { reverse: true, min: 1, ticks: { stepSize: 1, font: { size: 9 }, callback: v => Number.isInteger(v) ? v + '위' : '' } },
+        x: { ticks: { font: { size: 9 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 6 } },
+      },
+    },
+  });
 }
 
 async function addTrafficProduct() {
