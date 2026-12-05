@@ -367,15 +367,10 @@
     .alert-report-btn:hover { opacity: .85; }
 
     /* ── 랭킹 현황 키워드 행 ── */
-    .tr-hover-row { cursor: default; }
-    .tr-hover-row:hover { background: #f4faf6; }
-    #trHoverChart {
-      position: fixed; z-index: 1000; display: none; pointer-events: none;
-      width: 340px; padding: 10px 12px 6px; background: #fff;
-      border: 1px solid #e3e3e3; border-radius: 10px; box-shadow: 0 6px 24px rgba(0,0,0,.14);
-    }
-    #trHoverChart .trh-title { font-size: .75rem; font-weight: 700; color: #555; margin-bottom: 4px; }
-    #trHoverChart .trh-msg { font-size: .75rem; color: #aaa; padding: 30px 0; text-align: center; }
+    .tr-kw-block { border-bottom: 1px solid #f5f5f5; }
+    .tr-kw-block .rank-kw-row { border-bottom: none; }
+    .tr-chart-wrap { position: relative; height: 130px; padding: 0 14px 10px; }
+    .tr-chart-msg { position: absolute; inset: 0; display: none; align-items: center; justify-content: center; font-size: .75rem; color: #bbb; }
     .rank-kw-row {
       display: flex; align-items: center; gap: 10px;
       padding: 8px 14px; border-bottom: 1px solid #f5f5f5; font-size: .83rem;
@@ -538,7 +533,7 @@
 </div>
 
 <div id="toast"></div>
-<div id="trHoverChart"><div class="trh-title"></div><div class="trh-msg"></div><canvas id="trHoverCanvas" height="150"></canvas></div>
+
 
 <script>
 const API = '/api';
@@ -1476,7 +1471,6 @@ async function deleteProduct(id) {
 let _trafficKeywords = {};
 
 async function loadTraffic() {
-  Object.keys(_trHistCache).forEach(k => delete _trHistCache[k]);
   const container = document.getElementById('trafficContainer');
   container.innerHTML = '<p class="empty-msg">로딩 중…</p>';
   try {
@@ -1530,15 +1524,17 @@ async function loadTraffic() {
               ${kws.length ? kws.map(k => {
                 const r = rankMap[`${p.id}|${k}`];
                 return `
-                <div class="rank-kw-row tr-hover-row"
-                     onmouseenter="showTrafficHoverChart(event,${p.id},'${escQ(k)}')"
-                     onmousemove="moveTrafficHoverChart(event)"
-                     onmouseleave="hideTrafficHoverChart()">
+                <div class="tr-kw-block">
+                <div class="rank-kw-row">
                   <span class="kw-tag">${escH(k)}</span>
                   <span class="rank-curr">${r ? (r.rank != null ? r.rank + '위' : '순위 밖') : '수집 전'}</span>
                   <span>${r ? rankChange(r.rank, r.prev_rank) : ''}</span>
                   <span class="rank-time">${r ? fmtDate(r.collected_at) : ''}</span>
                   <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:.72rem" onclick="removeTrafficKeyword(${p.id},'${escQ(k)}')" title="키워드 삭제">×</button>
+                </div>
+                <div class="tr-chart-wrap" data-pid="${p.id}" data-kw="${escH(k)}">
+                  <canvas></canvas><div class="tr-chart-msg"></div>
+                </div>
                 </div>`; }).join('') : '<p style="font-size:.78rem;color:#bbb">키워드 없음</p>'}
               <div style="display:flex;gap:5px;margin-top:8px">
                 <input id="tr-kw-${p.id}" placeholder="키워드 추가" style="flex:1;max-width:240px;padding:4px 8px;font-size:.8rem;border:1px solid #ddd;border-radius:5px"
@@ -1550,79 +1546,94 @@ async function loadTraffic() {
       </div>`).join('');
   } catch {
     container.innerHTML = '<p class="empty-msg">데이터 로드 실패</p>';
-  }
-}
-
-/* 키워드 행에 마우스를 올리면 30일 순위 그래프를 띄운다 (클릭 없이) */
-const _trHistCache = {};
-let _trHoverChart = null;
-let _trHoverToken = 0;
-
-function moveTrafficHoverChart(ev) {
-  const box = document.getElementById('trHoverChart');
-  const w = box.offsetWidth || 340, h = box.offsetHeight || 200;
-  let x = ev.clientX + 16, y = ev.clientY + 16;
-  if (x + w > window.innerWidth - 8) x = ev.clientX - w - 16;
-  if (y + h > window.innerHeight - 8) y = ev.clientY - h - 16;
-  box.style.left = Math.max(8, x) + 'px';
-  box.style.top = Math.max(8, y) + 'px';
-}
-
-function hideTrafficHoverChart() {
-  _trHoverToken++;
-  document.getElementById('trHoverChart').style.display = 'none';
-}
-
-async function showTrafficHoverChart(ev, productId, keyword) {
-  const token = ++_trHoverToken;
-  const box = document.getElementById('trHoverChart');
-  const msg = box.querySelector('.trh-msg');
-  const canvas = document.getElementById('trHoverCanvas');
-  box.querySelector('.trh-title').textContent = `📈 "${keyword}" 30회 순위 추이`;
-  box.style.display = 'block';
-  moveTrafficHoverChart(ev);
-
-  const key = `${productId}|${keyword}`;
-  let data = _trHistCache[key];
-  if (!data) {
-    msg.textContent = '불러오는 중…'; msg.style.display = 'block'; canvas.style.display = 'none';
-    try {
-      const res = await fetch(`${API}/rankings/products/${productId}/history?keyword=${encodeURIComponent(keyword)}&limit=30`);
-      if (!res.ok) throw new Error();
-      data = _trHistCache[key] = await res.json();
-    } catch {
-      if (token === _trHoverToken) msg.textContent = '불러오기 실패';
-      return;
-    }
-  }
-  if (token !== _trHoverToken) return;  // 그새 다른 행으로 옮겨갔다
-
-  if (!data.length || data.every(d => d.rank == null)) {
-    msg.textContent = data.length ? '기간 내 25위 안에 든 적 없음' : '수집 기록 없음';
-    msg.style.display = 'block'; canvas.style.display = 'none';
     return;
   }
-  msg.style.display = 'none'; canvas.style.display = 'block';
+  drawTrafficCharts();
+}
 
-  const labels = data.map(d => { const dt = new Date(d.collected_at); return `${dt.getMonth()+1}/${dt.getDate()} ${dt.getHours()}시`; });
-  const ranks = data.map(d => d.rank);
-  const colors = ranks.map((r, i) => i > 0 && r !== ranks[i - 1] ? '#e74c3c' : '#4a90e2');
-  if (_trHoverChart) _trHoverChart.destroy();
-  _trHoverChart = new Chart(canvas, {
-    type: 'line',
-    data: { labels, datasets: [{
-      data: ranks, borderColor: '#4a90e2', backgroundColor: 'rgba(100,149,237,.12)',
-      pointBackgroundColor: colors, pointBorderColor: colors, pointRadius: 3,
-      tension: 0.3, fill: true, borderWidth: 2, spanGaps: false,
-    }]},
-    options: {
-      animation: false, responsive: true,
-      plugins: { legend: { display: false }, tooltip: { enabled: false } },
-      scales: {
-        y: { reverse: true, min: 1, ticks: { stepSize: 1, font: { size: 9 }, callback: v => Number.isInteger(v) ? v + '위' : '' } },
-        x: { ticks: { font: { size: 9 }, maxRotation: 0, autoSkip: true, maxTicksLimit: 6 } },
+/* 키워드마다 순위 그래프를 항상 펼쳐 둔다. 그래프 위에서 마우스를 움직이면
+   세로선과 점이 회차별로 따라가며 날짜·시간·순위를 보여준다. */
+let _trCharts = [];
+
+// 마우스 위치의 회차에 세로선을 긋는다
+const trCrosshair = {
+  id: 'trCrosshair',
+  afterDatasetsDraw(chart) {
+    const active = chart.tooltip?.getActiveElements?.() || [];
+    if (!active.length) return;
+    const x = active[0].element.x;
+    const { top, bottom } = chart.chartArea;
+    const ctx = chart.ctx;
+    ctx.save();
+    ctx.strokeStyle = 'rgba(3,199,90,.55)';
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke();
+    ctx.restore();
+  },
+};
+
+function fmtTick(iso) {
+  const d = new Date(iso);
+  return `${d.getMonth()+1}/${d.getDate()} ${String(d.getHours()).padStart(2,'0')}시`;
+}
+
+async function drawTrafficCharts() {
+  _trCharts.forEach(c => c.destroy());
+  _trCharts = [];
+  const wraps = [...document.querySelectorAll('#trafficContainer .tr-chart-wrap')];
+  if (!wraps.length) return;
+
+  let hist = {};
+  try {
+    const res = await fetch(`${API}/rankings/history/all?limit=30`);
+    if (!res.ok) throw new Error();
+    (await res.json()).forEach(h => { hist[`${h.product_id}|${h.keyword}`] = h.history; });
+  } catch {
+    wraps.forEach(w => { const m = w.querySelector('.tr-chart-msg'); m.textContent = '그래프 불러오기 실패'; m.style.display = 'flex'; });
+    return;
+  }
+
+  wraps.forEach(w => {
+    const data = hist[`${w.dataset.pid}|${w.dataset.kw}`] || [];
+    const msg = w.querySelector('.tr-chart-msg');
+    const canvas = w.querySelector('canvas');
+    if (!data.length) { msg.textContent = '수집 기록 없음'; msg.style.display = 'flex'; canvas.style.display = 'none'; return; }
+
+    const ranks = data.map(d => d.rank);
+    const colors = ranks.map((r, i) => i > 0 && r !== ranks[i - 1] ? '#e74c3c' : '#03c75a');
+    _trCharts.push(new Chart(canvas, {
+      type: 'line',
+      data: {
+        labels: data.map(d => fmtTick(d.collected_at)),
+        datasets: [{
+          data: ranks,
+          borderColor: '#03c75a', backgroundColor: 'rgba(3,199,90,.10)', fill: 'start',
+          borderWidth: 2, tension: 0.3, spanGaps: false,
+          pointRadius: 2.5, pointBackgroundColor: colors, pointBorderColor: colors,
+          pointHoverRadius: 7, pointHoverBorderWidth: 3, pointHoverBorderColor: '#fff',
+        }],
       },
-    },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: {
+          legend: { display: false },
+          tooltip: {
+            displayColors: false, backgroundColor: 'rgba(26,26,46,.9)', padding: 8,
+            callbacks: {
+              title: items => `📅 ${items[0].label}`,
+              label: c => c.raw != null ? `${c.raw}위` : '25위 밖',
+            },
+          },
+        },
+        scales: {
+          y: { reverse: true, min: 1, grace: 1, ticks: { stepSize: 1, font: { size: 9 }, color: '#aaa', maxTicksLimit: 5, callback: v => Number.isInteger(v) ? v + '위' : '' }, grid: { color: 'rgba(0,0,0,.05)' } },
+          x: { ticks: { font: { size: 9 }, color: '#aaa', maxRotation: 0, autoSkip: true, maxTicksLimit: 8 }, grid: { display: false } },
+        },
+      },
+      plugins: [trCrosshair],
+    }));
   });
 }
 
