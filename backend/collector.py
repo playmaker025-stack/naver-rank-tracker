@@ -395,7 +395,10 @@ def record_title_and_tag_changes(
     # 3) 검색 결과 제목 (인덱스 반영 수일 소요 — 최후 폴백, 25위 밖이면 없음)
     title_for_detection = scraped_title or commerce_title or found_title
     if title_for_detection:
-        last_title = product.naver_title or product.product_name
+        # 비교 기준은 네이버에서 받은 제목(naver_title)뿐이다. product_name은 앱에서
+        # 사용자가 바꾸는 표시명이라 기준으로 쓰면 '(트래픽)' 같은 앱 수정이 제목
+        # 변경으로 잡힌다. 기준값이 아직 없으면 이번 제목을 기준으로 저장만 한다.
+        last_title = product.naver_title
 
         # 추적 필드를 원상품명 → 채널 노출명으로 옮기는 첫 회차는 조용히 기준값만
         # 갈아끼운다. 그냥 두면 판매자가 아무것도 안 건드렸는데 전 상품에
@@ -408,12 +411,8 @@ def record_title_and_tag_changes(
             and _norm(last_title) == _norm(commerce_info.get("origin_name"))
         )
 
-        if not field_migration and _norm(title_for_detection) != _norm(last_title):
-            has_prior = product.naver_title is not None or db.query(ProductRankHistory).filter(
-                ProductRankHistory.product_id == product.id,
-                ProductRankHistory.collected_at < collected_at,
-            ).first() is not None
-            if has_prior and not _same_title_change_recorded(db, product.id, last_title, title_for_detection):
+        if last_title is not None and not field_migration and _norm(title_for_detection) != _norm(last_title):
+            if not _same_title_change_recorded(db, product.id, last_title, title_for_detection):
                 db.add(ProductTitleHistory(
                     product_id=product.id,
                     old_title=last_title,

@@ -35,6 +35,9 @@ class TrackedProduct(Base):
     naver_title: Mapped[str | None] = mapped_column(String, nullable=True, comment="마지막 수집 시 Naver API 반환 제목 (변경 감지 기준)")
     product_url: Mapped[str] = mapped_column(String, nullable=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+    # 트래픽 탭에 모아 볼 상품 표시. 별도 복사본을 만들지 않고 같은 레코드에 표시만
+    # 하므로 원래 스토어 목록에도 그대로 남고, 순위 수집 요청도 늘지 않는다.
+    is_traffic: Mapped[bool] = mapped_column(Boolean, default=False, server_default="0", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now())
 
     store: Mapped["Store"] = relationship(back_populates="products")

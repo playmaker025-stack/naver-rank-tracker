@@ -81,6 +81,50 @@ def _dedupe_title_history() -> None:
         logging.error("중복 이력 정리 실패: %s", exc)
 
 
+def _purge_app_made_title_history() -> None:
+    """네이버가 아니라 앱 때문에 생긴 가짜 제목 변경 이력 정리 (2026-12-06 이전 기록만).
+
+    두 가지 경로로 쌓였다 (원인은 같은 날 수정했으므로 이후 기록은 건드리지 않는다):
+    1) 앱에서 상품명을 수정하면 PATCH /name이 이력을 남겼다 — '(트래픽)' 붙인 것 등.
+       수집이 아니므로 그 시각에 순위 기록이 하나도 없다.
+    2) 등록 때 네이버 제목을 못 받으면 사용자가 입력한 표시명이 비교 기준이 돼서,
+       첫 수집에서 '표시명 → 실제 제목'이 변경으로 기록됐다. 첫 수집 회차에는
+       비교할 이전 네이버 제목이 있을 수 없으므로, 그보다 이른 순위 기록이 없는
+       회차의 이력은 모두 가짜다.
+    """
+    from datetime import datetime, timezone
+    from sqlalchemy import func as sa_func
+    from backend.database import SessionLocal
+    from backend.models import ProductRankHistory, ProductTitleHistory
+
+    cutoff = datetime(2026, 12, 6, 0, 0, 0, tzinfo=timezone.utc)
+    try:
+        db = SessionLocal()
+        rows = db.query(ProductTitleHistory).filter(ProductTitleHistory.changed_at < cutoff).all()
+        collect_times = {t for (t,) in db.query(ProductRankHistory.collected_at).distinct()}
+        first_rank = dict(
+            db.query(ProductRankHistory.product_id, sa_func.min(ProductRankHistory.collected_at))
+            .group_by(ProductRankHistory.product_id)
+            .all()
+        )
+        fake_ids = []
+        for r in rows:
+            app_edit = r.changed_at not in collect_times
+            first = first_rank.get(r.product_id)
+            first_collection = first is None or r.changed_at <= first
+            if app_edit or first_collection:
+                fake_ids.append(r.id)
+        if fake_ids:
+            db.query(ProductTitleHistory).filter(
+                ProductTitleHistory.id.in_(fake_ids)
+            ).delete(synchronize_session=False)
+            db.commit()
+            logging.info("앱 수정·첫 수집 가짜 제목 이력 %d건 삭제", len(fake_ids))
+        db.close()
+    except Exception as exc:
+        logging.error("가짜 제목 이력 정리 실패: %s", exc)
+
+
 async def _init_db_bg() -> None:
     """init_db()를 스레드풀에서 실행 — 이벤트 루프 블로킹 방지."""
     try:
@@ -89,6 +133,7 @@ async def _init_db_bg() -> None:
         logging.info("DB initialized")
         _purge_false_title_history()
         _dedupe_title_history()
+        _purge_app_made_title_history()
     except Exception as exc:
         logging.error("DB init failed (non-fatal): %s", exc)
 

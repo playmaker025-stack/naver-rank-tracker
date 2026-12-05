@@ -14,6 +14,7 @@ class ProductAdd(BaseModel):
     product_url: str
     product_name: str = ""  # 빈 문자열이면 API로 자동 조회
     keywords: list[str] = []  # 추적할 키워드 — 사용자가 직접 입력
+    is_traffic: bool = False  # 트래픽 탭에서 추가하면 True
 
 
 class ProductOut(BaseModel):
@@ -24,16 +25,19 @@ class ProductOut(BaseModel):
     product_name: str
     product_url: str
     is_active: bool
+    is_traffic: bool = False
     keywords: list[str]
 
     model_config = {"from_attributes": True}
 
 
 @router.get("", response_model=list[ProductOut])
-def list_products(store_id: int | None = None, db: Session = Depends(get_db)):
+def list_products(store_id: int | None = None, traffic: bool | None = None, db: Session = Depends(get_db)):
     q = db.query(TrackedProduct)
     if store_id:
         q = q.filter(TrackedProduct.store_id == store_id)
+    if traffic is not None:
+        q = q.filter(TrackedProduct.is_traffic == traffic)
     products = q.all()
     return [
         ProductOut(
@@ -44,6 +48,7 @@ def list_products(store_id: int | None = None, db: Session = Depends(get_db)):
             product_name=p.product_name,
             product_url=p.product_url,
             is_active=p.is_active,
+            is_traffic=p.is_traffic,
             keywords=[pk.keyword for pk in p.keywords],
         )
         for p in products
@@ -73,6 +78,9 @@ def add_product(body: ProductAdd, db: Session = Depends(get_db)):
     )
     if existing:
         existing.is_active = True
+        if body.is_traffic:
+            # 이미 추적 중인 상품을 트래픽 탭에서 다시 넣으면 표시만 단다 (중복 생성 X)
+            existing.is_traffic = True
         existing_kws = {pk.keyword for pk in existing.keywords}
         for kw in body.keywords:
             kw = kw.strip()
@@ -89,6 +97,7 @@ def add_product(body: ProductAdd, db: Session = Depends(get_db)):
             product_name=existing.product_name,
             product_url=existing.product_url,
             is_active=existing.is_active,
+            is_traffic=existing.is_traffic,
             keywords=[pk.keyword for pk in existing.keywords],
         )
 
@@ -96,8 +105,11 @@ def add_product(body: ProductAdd, db: Session = Depends(get_db)):
         store_id=body.store_id,
         naver_product_id=naver_product_id,
         product_name=product_name,
-        naver_title=info.get("product_name") or product_name or None,
+        # 감지 기준값은 네이버에서 받은 제목만. 사용자가 입력한 표시명을 넣으면
+        # 첫 수집에서 '표시명 → 실제 제목'이 가짜 제목 변경으로 기록된다.
+        naver_title=info.get("product_name") or None,
         product_url=info.get("product_url", body.product_url),
+        is_traffic=body.is_traffic,
     )
     db.add(product)
     db.flush()
@@ -119,6 +131,7 @@ def add_product(body: ProductAdd, db: Session = Depends(get_db)):
         product_name=product.product_name,
         product_url=product.product_url,
         is_active=product.is_active,
+        is_traffic=product.is_traffic,
         keywords=[pk.keyword for pk in product.keywords],
     )
 
@@ -129,20 +142,16 @@ class ProductNameUpdate(BaseModel):
 
 @router.patch("/{product_id}/name", response_model=ProductOut)
 def update_product_name(product_id: int, body: ProductNameUpdate, db: Session = Depends(get_db)):
-    from backend.models import ProductTitleHistory
-    from datetime import datetime, timezone
+    """앱 표시용 이름만 바꾼다.
+
+    제목 변경 이력은 **네이버 스토어에서 실제로 바뀐 제목**만 담는다. 예전엔 여기서도
+    이력을 남겨, 앱에서 '(트래픽)'을 붙인 것이 순위 추이에 제목 변경으로 떴다.
+    naver_title(변경 감지 기준값)도 건드리지 않는다.
+    """
     product = db.get(TrackedProduct, product_id)
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
-    new_name = body.product_name.strip()
-    if new_name and new_name != product.product_name:
-        db.add(ProductTitleHistory(
-            product_id=product.id,
-            old_title=product.product_name,
-            new_title=new_name,
-            changed_at=datetime.now(timezone.utc),
-        ))
-    product.product_name = new_name
+    product.product_name = body.product_name.strip()
     db.commit()
     db.refresh(product)
     return ProductOut(
@@ -153,6 +162,7 @@ def update_product_name(product_id: int, body: ProductNameUpdate, db: Session = 
         product_name=product.product_name,
         product_url=product.product_url,
         is_active=product.is_active,
+        is_traffic=product.is_traffic,
         keywords=[pk.keyword for pk in product.keywords],
     )
 
@@ -263,6 +273,7 @@ def update_product_url(product_id: int, body: ProductUrlUpdate, db: Session = De
             product_name=product.product_name,
             product_url=product.product_url,
             is_active=product.is_active,
+            is_traffic=product.is_traffic,
             keywords=[pk.keyword for pk in product.keywords],
         ),
         naver_product_id_changed=changed,
@@ -270,6 +281,32 @@ def update_product_url(product_id: int, body: ProductUrlUpdate, db: Session = De
         new_naver_product_id=new_id,
         history_rows_cleared=cleared,
         history_rows_kept=kept,
+    )
+
+
+class ProductTrafficUpdate(BaseModel):
+    is_traffic: bool
+
+
+@router.patch("/{product_id}/traffic", response_model=ProductOut)
+def set_product_traffic(product_id: int, body: ProductTrafficUpdate, db: Session = Depends(get_db)):
+    """트래픽 탭 소속 여부만 바꾼다. 상품·키워드·순위 이력은 건드리지 않는다."""
+    product = db.get(TrackedProduct, product_id)
+    if not product:
+        raise HTTPException(status_code=404, detail="Product not found")
+    product.is_traffic = body.is_traffic
+    db.commit()
+    db.refresh(product)
+    return ProductOut(
+        id=product.id,
+        store_id=product.store_id,
+        store_name=product.store.name,
+        naver_product_id=product.naver_product_id,
+        product_name=product.product_name,
+        product_url=product.product_url,
+        is_active=product.is_active,
+        is_traffic=product.is_traffic,
+        keywords=[pk.keyword for pk in product.keywords],
     )
 
 
@@ -289,6 +326,7 @@ def toggle_product(product_id: int, db: Session = Depends(get_db)):
         product_name=product.product_name,
         product_url=product.product_url,
         is_active=product.is_active,
+        is_traffic=product.is_traffic,
         keywords=[pk.keyword for pk in product.keywords],
     )
 

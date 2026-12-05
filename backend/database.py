@@ -55,6 +55,16 @@ def _run_migrations():
                 conn.commit()
         except Exception:
             pass
+    # 트래픽 탭 표시 컬럼. 컬럼을 **이번에 새로 만든 경우에만** 제목에 '트래픽'이 든
+    # 기존 상품을 표시한다. 매 기동마다 돌리면 사용자가 탭에서 뺀 상품이 재배포 때
+    # 다시 들어온다.
+    try:
+        with engine.connect() as conn:
+            conn.execute(text("ALTER TABLE tracked_products ADD COLUMN is_traffic BOOLEAN NOT NULL DEFAULT FALSE"))
+            conn.execute(text("UPDATE tracked_products SET is_traffic = TRUE WHERE product_name LIKE '%트래픽%'"))
+            conn.commit()
+    except Exception:
+        pass
     # product_tag_history 테이블 생성 (모델로 자동 처리)
     try:
         with engine.connect() as conn:

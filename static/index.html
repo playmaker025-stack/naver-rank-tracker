@@ -399,6 +399,7 @@
 
 <div class="tabs">
   <button class="tab active" onclick="switchTab('rankings')">📊 랭킹 현황</button>
+  <button class="tab" onclick="switchTab('traffic')">🚦 트래픽</button>
   <button class="tab" onclick="switchTab('trends')">📈 순위 추이</button>
   <button class="tab" onclick="switchTab('keywords')">🔍 TOP10 검색</button>
   <button class="tab" onclick="switchTab('products')">📦 상품 관리</button>
@@ -415,6 +416,27 @@
       <button class="btn btn-ghost btn-sm" onclick="loadRankings()">↺ 새로고침</button>
     </div>
     <div id="rankingsContainer"><p class="empty-msg">로딩 중…</p></div>
+  </div>
+
+  <!-- ─── 트래픽 ─── -->
+  <div id="tab-traffic" class="panel">
+    <div class="section-header"><h2>트래픽 상품 추가</h2></div>
+    <div class="input-row">
+      <select id="trafficStoreSelect"><option value="">스토어 선택</option></select>
+      <input id="trafficUrl" placeholder="상품 URL (스마트스토어 / 네이버 쇼핑)" />
+      <input id="trafficName" placeholder="상품명 (비워두면 자동 조회)" />
+      <input id="trafficKeywords" placeholder="추적 키워드 (쉼표로 구분)" />
+      <button class="btn btn-primary" onclick="addTrafficProduct()">추가</button>
+    </div>
+    <p style="font-size:.75rem;color:#999;margin:-4px 0 14px">
+      트래픽 탭의 상품은 원래 스토어 목록(랭킹 현황·상품 관리)에도 그대로 보입니다. 키워드·이름을 바꾸면 양쪽에 같이 반영됩니다.
+      이미 추적 중인 상품 URL을 넣으면 새로 만들지 않고 트래픽 표시만 붙습니다.
+    </p>
+    <div class="section-header">
+      <h2>트래픽 상품 순위</h2>
+      <button class="btn btn-ghost btn-sm" onclick="loadTraffic()">↺ 새로고침</button>
+    </div>
+    <div id="trafficContainer"><p class="empty-msg">로딩 중…</p></div>
   </div>
 
   <!-- ─── 순위 추이 ─── -->
@@ -521,7 +543,7 @@ function switchTab(name) {
   document.getElementById('tab-' + name).classList.add('active');
   event.currentTarget.classList.add('active');
 
-  const loaders = { rankings: loadRankings, trends: loadTrends, keywords: loadKeywordsTab, products: loadProducts, stores: loadStores, watchKeywords: loadProductKeywords };
+  const loaders = { rankings: loadRankings, traffic: loadTraffic, trends: loadTrends, keywords: loadKeywordsTab, products: loadProducts, stores: loadStores, watchKeywords: loadProductKeywords };
   if (loaders[name]) loaders[name]();
 }
 
@@ -1435,6 +1457,148 @@ async function deleteProduct(id) {
   }
   toast('삭제되었습니다.');
   loadProducts();
+}
+
+/* ════════════════════════════════
+   트래픽 탭
+   상품 관리 탭과 같은 상품을 보여주므로 요소 id에 'tr-' 접두어를 붙여 겹치지 않게 한다.
+════════════════════════════════ */
+let _trafficKeywords = {};
+
+async function loadTraffic() {
+  const container = document.getElementById('trafficContainer');
+  container.innerHTML = '<p class="empty-msg">로딩 중…</p>';
+  try {
+    const [storesRes, prodRes, rankRes] = await Promise.all([
+      fetch(`${API}/stores`), fetch(`${API}/products?traffic=true`), fetch(`${API}/rankings/products`),
+    ]);
+    if (!storesRes.ok || !prodRes.ok || !rankRes.ok) throw new Error('load failed');
+    const stores = await storesRes.json();
+    const products = await prodRes.json();
+    const ranks = await rankRes.json();
+
+    const select = document.getElementById('trafficStoreSelect');
+    const prevSel = select.value;
+    select.innerHTML = '<option value="">스토어 선택</option>' + stores.map(s => `<option value="${s.id}">${escH(s.name)}</option>`).join('');
+    select.value = prevSel;
+
+    if (!products.length) {
+      container.innerHTML = '<p class="empty-msg">트래픽 상품이 없습니다. 위에서 추가하세요.</p>';
+      return;
+    }
+
+    const rankMap = {};
+    ranks.forEach(r => { rankMap[`${r.product_id}|${r.keyword}`] = r; });
+    _trafficKeywords = {};
+    products.forEach(p => { _trafficKeywords[p.id] = [...p.keywords]; });
+
+    const byStore = {};
+    products.forEach(p => { (byStore[p.store_name] ||= []).push(p); });
+    const sortedStores = Object.entries(byStore).sort(([a], [b]) => a.localeCompare(b, 'ko'));
+
+    container.innerHTML = sortedStores.map(([storeName, prods], si) => `
+      <div class="acc-store">
+        <div class="acc-store-header" onclick="toggleAcc('tr-s${si}')">
+          <span class="acc-arrow" id="arr-tr-s${si}">▶</span>
+          🏪 ${escH(storeName)}
+          <span style="margin-left:auto;font-size:.75rem;color:#888;font-weight:400">${prods.length}개 상품</span>
+        </div>
+        <div class="acc-store-body" id="body-tr-s${si}">
+          ${[...prods].sort((a, b) => (a.product_name || '').localeCompare(b.product_name || '', 'ko')).map(p => {
+            const kws = [...p.keywords].sort((a, b) => a.localeCompare(b, 'ko'));
+            const best = kws.reduce((b, k) => { const r = rankMap[`${p.id}|${k}`]; return r && r.rank != null && (b == null || r.rank < b) ? r.rank : b; }, null);
+            return `
+            <div style="border:1px solid #eee;border-radius:8px;padding:14px 16px;margin-bottom:8px;background:#fff">
+              <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap">
+                <a href="${escH(p.product_url)}" target="_blank" style="flex:1;min-width:140px;font-size:.88rem;font-weight:700;color:#1a1a2e;text-decoration:none">${escH(p.product_name || p.naver_product_id)}</a>
+                <span style="font-size:.75rem;color:#888">${best != null ? `최고 ${best}위` : '순위 없음'}</span>
+                <span class="badge ${p.is_active ? 'badge-on' : 'badge-off'}">${p.is_active ? '추적중' : '중지'}</span>
+                <button class="btn btn-ghost btn-sm" onclick="toggleTrafficActive(${p.id})">${p.is_active ? '중지' : '재개'}</button>
+                <button class="btn btn-ghost btn-sm" onclick="removeFromTraffic(${p.id})" title="상품은 그대로 두고 트래픽 탭에서만 뺍니다">트래픽에서 빼기</button>
+              </div>
+              ${kws.length ? kws.map(k => {
+                const r = rankMap[`${p.id}|${k}`];
+                return `
+                <div class="rank-kw-row">
+                  <span class="kw-tag">${escH(k)}</span>
+                  <span class="rank-curr">${r ? (r.rank != null ? r.rank + '위' : '순위 밖') : '수집 전'}</span>
+                  <span>${r ? rankChange(r.rank, r.prev_rank) : ''}</span>
+                  <span class="rank-time">${r ? fmtDate(r.collected_at) : ''}</span>
+                  <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:.72rem" onclick="openChart(${p.id},'${escQ(k)}','${escQ(p.product_name || '')}')">📈</button>
+                  <button class="btn btn-ghost btn-sm" style="padding:2px 8px;font-size:.72rem" onclick="removeTrafficKeyword(${p.id},'${escQ(k)}')" title="키워드 삭제">×</button>
+                </div>`; }).join('') : '<p style="font-size:.78rem;color:#bbb">키워드 없음</p>'}
+              <div style="display:flex;gap:5px;margin-top:8px">
+                <input id="tr-kw-${p.id}" placeholder="키워드 추가" style="flex:1;max-width:240px;padding:4px 8px;font-size:.8rem;border:1px solid #ddd;border-radius:5px"
+                       onkeydown="if(event.key==='Enter')addTrafficKeyword(${p.id})" />
+                <button class="btn btn-primary btn-sm" onclick="addTrafficKeyword(${p.id})">추가</button>
+              </div>
+            </div>`; }).join('')}
+        </div>
+      </div>`).join('');
+  } catch {
+    container.innerHTML = '<p class="empty-msg">데이터 로드 실패</p>';
+  }
+}
+
+async function addTrafficProduct() {
+  const storeId = document.getElementById('trafficStoreSelect').value;
+  const url = document.getElementById('trafficUrl').value.trim();
+  const name = document.getElementById('trafficName').value.trim();
+  const keywords = document.getElementById('trafficKeywords').value
+    .split(',').map(k => k.trim()).filter(Boolean);
+  if (!storeId || !url) { toast('스토어와 상품 URL을 입력하세요.'); return; }
+
+  toast('상품 정보를 가져오는 중…');
+  const res = await fetch(`${API}/products`, {
+    method: 'POST', headers: {'Content-Type':'application/json'},
+    body: JSON.stringify({ store_id: parseInt(storeId), product_url: url, product_name: name, keywords, is_traffic: true })
+  });
+  if (res.ok) {
+    toast('트래픽 상품이 추가되었습니다.');
+    ['trafficUrl', 'trafficName', 'trafficKeywords'].forEach(id => document.getElementById(id).value = '');
+    loadTraffic();
+  } else {
+    let msg = `추가 실패 (HTTP ${res.status})`;
+    try { const err = await res.json(); if (err.detail) msg = '추가 실패: ' + err.detail; } catch {}
+    toast(msg);
+  }
+}
+
+async function saveTrafficKeywords(productId, keywords) {
+  const res = await fetch(`${API}/products/${productId}/keywords`, {
+    method: 'PUT', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(keywords)
+  });
+  if (res.ok) { toast('키워드가 업데이트되었습니다.'); loadTraffic(); }
+  else toast('키워드 업데이트 실패');
+}
+
+function addTrafficKeyword(productId) {
+  const kw = document.getElementById(`tr-kw-${productId}`).value.trim();
+  if (!kw) return;
+  const keywords = [...(_trafficKeywords[productId] || [])];
+  if (keywords.includes(kw)) { toast('이미 있는 키워드입니다.'); return; }
+  keywords.push(kw);
+  saveTrafficKeywords(productId, keywords);
+}
+
+function removeTrafficKeyword(productId, keyword) {
+  if (!confirm(`'${keyword}' 키워드를 삭제할까요?\n상품 관리 탭에서도 같이 빠집니다.`)) return;
+  saveTrafficKeywords(productId, (_trafficKeywords[productId] || []).filter(k => k !== keyword));
+}
+
+async function toggleTrafficActive(id) {
+  const res = await fetch(`${API}/products/${id}/toggle`, { method: 'PATCH' });
+  if (!res.ok) toast('변경 실패');
+  loadTraffic();
+}
+
+async function removeFromTraffic(id) {
+  if (!confirm('트래픽 탭에서만 뺄까요?\n상품과 순위 이력은 그대로 남습니다.')) return;
+  const res = await fetch(`${API}/products/${id}/traffic`, {
+    method: 'PATCH', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({ is_traffic: false })
+  });
+  if (res.ok) { toast('트래픽 탭에서 뺐습니다.'); loadTraffic(); }
+  else toast('변경 실패');
 }
 
 /* ════════════════════════════════
